@@ -54,6 +54,7 @@ HRRR_RUNS_URL = os.getenv("HRRR_RUNS_URL", "https://storage.googleapis.com/opim5
 HRRR_MAX_AGE_HOURS = 14        # newest run older than this = something is wrong upstream: use the NWS forecast instead
 MAX_FILLED_LOAD_HOURS = 24     # more missing hours than this in the past week = the load data is broken, do not guess
 WEATHER_KEY = f"{ENERGY_PREFIX}/datasets/bdl_weather_forecast_master.csv"
+OBS_KEY = f"{ENERGY_PREFIX}/datasets/bdl_weather_obs_master.csv"   # Tomato: the weather that happened (scraper-weather-obs)
 LOAD_KEY = f"{ENERGY_PREFIX}/datasets/ct_load_5min_hourly_master.csv"
 LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/latest.csv"
 HISTORY_PREFIX = f"{ENERGY_PREFIX}/forecasts/history"
@@ -88,18 +89,23 @@ def calendar_features(hours_utc):
     return out
 
 
-def make_inputs(issue_hour_utc, load, weather, card):
+def make_inputs(issue_hour_utc, load, weather, card, past_weather=None):
     """The model's two inputs for ONE forecast issued at issue_hour_utc.
     load: Connecticut load in MW indexed by UTC hour (only hours that are over).
     weather: the WEATHER columns indexed by UTC hour, covering the next 24 hours.
     card: the model card (look-back, horizon and the scaling numbers).
-    Returns past (lookback, 3) and future (horizon, 13), both scaled."""
+    past_weather (Tomato): the weather that HAPPENED, indexed by UTC hour, covering the past week. Used only when the
+    card lists "past_weather_columns" (for example ["temp_f"]): heat comes on after it has been cold for a while.
+    Returns past (lookback, 3 + extra) and future (horizon, 13), both scaled."""
     issue = pd.Timestamp(issue_hour_utc)
     past_hours = pd.date_range(issue - pd.Timedelta(hours=card["lookback_hours"]), periods=card["lookback_hours"], freq="h")
     future_hours = pd.date_range(issue + pd.Timedelta(hours=1), periods=card["horizon_hours"], freq="h")
     past_load = (load.reindex(past_hours).values - card["load_mean"]) / card["load_std"]
     past_cal = calendar_features(past_hours)[["hour_sin", "hour_cos"]].values
-    past = np.column_stack([past_load, past_cal])
+    past_columns = [past_load, past_cal]
+    for column in card.get("past_weather_columns", []):                                  # Tomato
+        past_columns.append((past_weather[column].reindex(past_hours).values - card["weather_mean"][column]) / card["weather_std"][column])
+    past = np.column_stack(past_columns)
     future_weather = weather[WEATHER].reindex(future_hours)
     scaled_weather = []
     for column in WEATHER:
@@ -172,7 +178,31 @@ def hrrr_run_tables(targets, n_runs, now):
     return tables[-n_runs:]
 
 
-def predict_scaled(model, card, this_hour, past_load, tables):
+def past_weather_table(bucket, past_hours, columns, tables, card):
+    """Tomato: the real weather for the past week from scraper-weather-obs. A missing hour takes the HRRR value for that
+    hour if a run covers it, then the NWS forecast that was made for it, then its neighbors. A forecast is never
+    skipped: if nothing at all is there, the training average stands in. Returns (table, hours that were missing)."""
+    obs = read_csv(bucket, OBS_KEY)
+    if obs is None or len(obs) == 0:
+        table = pd.DataFrame(index=past_hours, columns=columns, dtype=float)
+    else:
+        obs["hour_utc"] = pd.to_datetime(obs["hour_utc"], utc=True)
+        obs = obs.drop_duplicates("hour_utc", keep="last").set_index("hour_utc").sort_index()
+        table = obs.reindex(past_hours)[columns].astype(float)
+    missing = int(table.isna().any(axis=1).sum())
+    for run in tables:                                    # HRRR runs also cover a few hours before they were issued
+        table = table.fillna(run.reindex(past_hours)[columns])
+    if table.isna().any().any():
+        forecasts = read_csv(bucket, WEATHER_KEY)
+        if forecasts is not None and len(forecasts) > 0:
+            table = table.fillna(latest_weather(forecasts).reindex(past_hours)[columns].astype(float))
+    table = table.interpolate(limit_direction="both")
+    for column in columns:
+        table[column] = table[column].fillna(card["weather_mean"][column])
+    return table, missing
+
+
+def predict_scaled(model, card, this_hour, past_load, tables, past_weather=None):
     """Run the model once per weather run (one table per run). A one-input model (FP1's Sequential LSTM) gets one
     make_window table per run; a two-input model (past, future) gets make_inputs. Returns the scaled predictions."""
     if len(model.inputs) == 1:
@@ -182,7 +212,7 @@ def predict_scaled(model, card, this_hour, past_load, tables):
         return np.asarray(model.predict(np.stack(windows), verbose=0))
     futures = []
     for table in tables:
-        past, future = make_inputs(this_hour, past_load, table, card)
+        past, future = make_inputs(this_hour, past_load, table, card, past_weather)
         futures.append(future)
     past_batch = np.repeat(past[np.newaxis], len(futures), axis=0)
     return np.asarray(model.predict([past_batch, np.stack(futures)], verbose=0))
@@ -289,7 +319,13 @@ def run_once(dry_run: bool = False) -> dict:
     if len(model.inputs) == 1 and "columns" not in card:
         return {"status": "bad_card", "message": "This model has one input, so model_card.json needs the \"columns\" list "
                 "(FP1 Part 7 writes it)."}
-    scaled = predict_scaled(model, card, this_hour, past_load, tables)
+    # Tomato: the past week of real weather for models that read it (card "past_weather_columns")
+    past_weather = None
+    filled_past_weather = 0
+    past_columns = list(card.get("past_weather_columns", []))
+    if len(past_columns) > 0:
+        past_weather, filled_past_weather = past_weather_table(bucket, past_hours, past_columns, tables, card)
+    scaled = predict_scaled(model, card, this_hour, past_load, tables, past_weather)
     piles = predict_piles(card, scaled, medians_only=(method == "lstm_hrrr_runs"))
     low, expected, high = low_expected_high(piles)
     if method == "none":
@@ -319,6 +355,7 @@ def run_once(dry_run: bool = False) -> dict:
                "avg_range_width_mw": None if np.isnan(low).all() else round(float(np.mean(high - low)), 1),
                "weather_source": weather_source, "weather_runs_used": len(tables),
                "filled_weather_values": filled_weather, "filled_load_values": filled_load,
+               "past_weather_columns": past_columns, "filled_past_weather_hours": filled_past_weather,
                "network": ", ".join(layers), "params": int(model.count_params())}
     if dry_run:
         summary["dry_run"] = True
