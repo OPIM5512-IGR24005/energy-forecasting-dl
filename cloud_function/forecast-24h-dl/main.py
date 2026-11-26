@@ -35,6 +35,8 @@ import logging
 import os
 import tempfile
 import traceback
+import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 import keras
@@ -63,6 +65,15 @@ RANGE_METHODS = ["none", "lstm_hrrr_runs", "lstm_quantiles", "lstm_quantiles_poo
 # What made this hour's forecast (this function, the Keras version, the network's layers): the class collector reads it
 # to check that every 5509 forecast comes from a Keras network
 RUN_SUMMARY_KEY = f"{ENERGY_PREFIX}/forecasts/run_summary.json"
+# Tomato: the NWS forecast for 3 coastal airports, where most of Connecticut lives. Used only by a model whose card
+# lists "coast_columns". A missing coastal value takes Bradley's value for that hour, so the forecast never stops.
+COAST_STATIONS = {"BDR": ("41.1635", "-73.1262"),   # Bridgeport
+                  "HVN": ("41.2637", "-72.8868"),   # New Haven
+                  "GON": ("41.3297", "-72.0451")}   # Groton / New London
+COAST_FROM = {"coast_temp": "temp_f", "coast_dew": "dewpoint_f", "coast_cloud": "cloud_cover_pct"}
+COAST_FIELDS = {("temperature", "hourly"): "temp_f", ("temperature", "dew point"): "dewpoint_f",
+                ("cloud-amount", "total"): "cloud_cover_pct"}
+COAST_LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/coast_latest.csv"
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -110,6 +121,8 @@ def make_inputs(issue_hour_utc, load, weather, card, past_weather=None):
     scaled_weather = []
     for column in WEATHER:
         scaled_weather.append((future_weather[column].values - card["weather_mean"][column]) / card["weather_std"][column])
+    for column in card.get("coast_columns", []):                                         # Tomato: coastal airports
+        scaled_weather.append((weather[column].reindex(future_hours).values - card["weather_mean"][column]) / card["weather_std"][column])
     future = np.column_stack(scaled_weather + [calendar_features(future_hours).values])
     return past.astype("float32"), future.astype("float32")
 
@@ -176,6 +189,52 @@ def hrrr_run_tables(targets, n_runs, now):
         if targets.isin(table.index).all() and not table.reindex(targets).isna().any().any():
             tables.append(table)
     return tables[-n_runs:]
+
+
+def coast_station_forecast(lat, lon):
+    """Tomato: the NWS hourly forecast for one point (the same source as scraper-weather-forecast), as a table indexed
+    by UTC hour with temp_f, dewpoint_f and cloud_cover_pct."""
+    url = f"https://forecast.weather.gov/MapClick.php?lat={lat}&lon={lon}&FcstType=digitalDWML"
+    request = urllib.request.Request(url, headers={"User-Agent": "OPIM5509-student-forecast (UConn)"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        root = ET.fromstring(response.read())
+    starts = [pd.Timestamp(t.text).tz_convert("UTC") for t in root.iter("start-valid-time")]
+    table = pd.DataFrame(index=pd.DatetimeIndex(starts))
+    for el in root.iter():
+        key = (el.tag, el.get("type"))
+        if key in COAST_FIELDS:
+            values = [float(v.text) if v.text not in (None, "") else np.nan for v in el.findall("value")]
+            if len(values) == len(table):
+                table[COAST_FIELDS[key]] = values
+    return table[~table.index.duplicated()]
+
+
+def add_coast(tables, targets):
+    """Tomato: add coast_temp, coast_dew and coast_cloud (the average of the 3 coastal airports' NWS forecasts) to every
+    weather table. Any missing value takes Bradley's own value for that hour. Returns (tables, stations used, values filled)."""
+    parts, used = [], []
+    for station, (lat, lon) in COAST_STATIONS.items():
+        try:
+            parts.append(coast_station_forecast(lat, lon).reindex(targets))
+            used.append(station)
+        except Exception as err:
+            logging.warning("Coastal forecast %s failed: %s", station, err)
+    coast = pd.DataFrame(index=targets)
+    for column, source in COAST_FROM.items():
+        if parts:
+            stack = np.column_stack([p[source].values if source in p.columns else np.full(len(targets), np.nan) for p in parts])
+            with np.errstate(all="ignore"):
+                coast[column] = np.where(np.isnan(stack).all(axis=1), np.nan, np.nanmean(stack, axis=1))
+        else:
+            coast[column] = np.nan
+    filled = int(coast.isna().sum().sum())
+    out = []
+    for table in tables:
+        t = table.copy()
+        for column, source in COAST_FROM.items():
+            t[column] = coast[column].reindex(t.index).fillna(t[source]) if len(t.index) else t[source]
+        out.append(t)
+    return out, used, filled, coast
 
 
 def past_weather_table(bucket, past_hours, columns, tables, card):
@@ -316,6 +375,9 @@ def run_once(dry_run: bool = False) -> dict:
         tables = [nws]
         weather_source = "nws_fallback"
 
+    coast_used, coast_filled, coast_table = None, None, None
+    if len(card.get("coast_columns", [])) > 0:                       # Tomato: coastal airports (never stops the forecast)
+        tables, coast_used, coast_filled, coast_table = add_coast(tables, targets)
     if len(model.inputs) == 1 and "columns" not in card:
         return {"status": "bad_card", "message": "This model has one input, so model_card.json needs the \"columns\" list "
                 "(FP1 Part 7 writes it)."}
@@ -356,7 +418,8 @@ def run_once(dry_run: bool = False) -> dict:
                "weather_source": weather_source, "weather_runs_used": len(tables),
                "filled_weather_values": filled_weather, "filled_load_values": filled_load,
                "past_weather_columns": past_columns, "filled_past_weather_hours": filled_past_weather,
-               "network": ", ".join(layers), "params": int(model.count_params())}
+               "network": ", ".join(layers), "params": int(model.count_params()),
+               "coast_stations": coast_used, "coast_values_filled_from_bradley": coast_filled}
     if dry_run:
         summary["dry_run"] = True
         return summary
@@ -371,8 +434,14 @@ def run_once(dry_run: bool = False) -> dict:
     summary["master_rows"] = int(len(master))
     run_summary = {"function": "forecast-24h-dl", "keras_version": keras.__version__,
                    "issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "model_version": model_version,
-                   "range_method": range_method, "layers": layers, "params": int(model.count_params())}
+                   "range_method": range_method, "layers": layers, "params": int(model.count_params()),
+                   "coast_support": True, "coast_stations": coast_used}
     bucket.blob(RUN_SUMMARY_KEY).upload_from_string(json.dumps(run_summary, indent=1), content_type="application/json")
+    if coast_table is not None:
+        try:
+            bucket.blob(COAST_LATEST_KEY).upload_from_string(coast_table.rename_axis("target_hour_utc").reset_index().to_csv(index=False), content_type="text/csv")
+        except Exception as err:
+            logging.warning("coast_latest.csv not saved: %s", err)
     return summary
 
 
