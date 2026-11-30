@@ -74,6 +74,9 @@ COAST_FROM = {"coast_temp": "temp_f", "coast_dew": "dewpoint_f", "coast_cloud": 
 COAST_FIELDS = {("temperature", "hourly"): "temp_f", ("temperature", "dew point"): "dewpoint_f",
                 ("cloud-amount", "total"): "cloud_cover_pct"}
 COAST_LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/coast_latest.csv"
+# Tomato (Nov 30): ISO New England's own Connecticut forecast, saved every hour by scraper-isone. Read only by a model whose
+# card lists "iso_columns" (["iso_delta_mw"]): the network gets ISO's expected change from yesterday as one more input.
+ISO_FC_KEY = f"{ENERGY_PREFIX}/datasets/isone_ct_forecast_master.csv"
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -122,6 +125,8 @@ def make_inputs(issue_hour_utc, load, weather, card, past_weather=None):
     for column in WEATHER:
         scaled_weather.append((future_weather[column].values - card["weather_mean"][column]) / card["weather_std"][column])
     for column in card.get("coast_columns", []):                                         # Tomato: coastal airports
+        scaled_weather.append((weather[column].reindex(future_hours).values - card["weather_mean"][column]) / card["weather_std"][column])
+    for column in card.get("iso_columns", []):                                           # Tomato: ISO's own forecast
         scaled_weather.append((weather[column].reindex(future_hours).values - card["weather_mean"][column]) / card["weather_std"][column])
     future = np.column_stack(scaled_weather + [calendar_features(future_hours).values])
     return past.astype("float32"), future.astype("float32")
@@ -235,6 +240,30 @@ def add_coast(tables, targets):
             t[column] = coast[column].reindex(t.index).fillna(t[source]) if len(t.index) else t[source]
         out.append(t)
     return out, used, filled, coast
+
+
+def add_iso(bucket, tables, targets, now, load):
+    """Tomato: add "iso_delta_mw" to every weather table = ISO New England's newest published Connecticut forecast for each
+    target hour minus its newest forecast for the same hour 24 hours earlier (how much ISO expects the load to change from
+    yesterday). A missing hour takes its neighbors; with no ISO data at all the change is 0, so the forecast never stops."""
+    iso = read_csv(bucket, ISO_FC_KEY)
+    delta = pd.Series(np.nan, index=targets)
+    newest_issue = None
+    if iso is not None and len(iso) > 0:
+        iso["issued_at_utc"] = pd.to_datetime(iso["issued_at_utc"], utc=True)
+        iso["target_hour_utc"] = pd.to_datetime(iso["target_hour_utc"], utc=True)
+        iso = iso[iso["issued_at_utc"] <= pd.Timestamp(now)].dropna(subset=["isone_forecast_mw"]).sort_values("issued_at_utc")
+        newest = iso.drop_duplicates("target_hour_utc", keep="last").set_index("target_hour_utc")["isone_forecast_mw"].astype(float)
+        delta = pd.Series(newest.reindex(targets).values - newest.reindex(targets - pd.Timedelta(hours=24)).values, index=targets)
+        newest_issue = None if len(iso) == 0 else iso["issued_at_utc"].max().isoformat()
+    missing = int(delta.isna().sum())
+    delta = delta.interpolate(limit_direction="both").fillna(0.0)
+    out = []
+    for table in tables:
+        t = table.copy()
+        t["iso_delta_mw"] = delta.reindex(t.index).values if len(t.index) else np.nan
+        out.append(t)
+    return out, {"iso_hours_missing": missing, "iso_newest_issued_utc": newest_issue}
 
 
 def past_weather_table(bucket, past_hours, columns, tables, card):
@@ -378,6 +407,9 @@ def run_once(dry_run: bool = False) -> dict:
     coast_used, coast_filled, coast_table = None, None, None
     if len(card.get("coast_columns", [])) > 0:                       # Tomato: coastal airports (never stops the forecast)
         tables, coast_used, coast_filled, coast_table = add_coast(tables, targets)
+    iso_info = {}
+    if len(card.get("iso_columns", [])) > 0:                         # Tomato: ISO's forecast as an input
+        tables, iso_info = add_iso(bucket, tables, targets, now, load)
     if len(model.inputs) == 1 and "columns" not in card:
         return {"status": "bad_card", "message": "This model has one input, so model_card.json needs the \"columns\" list "
                 "(FP1 Part 7 writes it)."}
@@ -420,6 +452,7 @@ def run_once(dry_run: bool = False) -> dict:
                "past_weather_columns": past_columns, "filled_past_weather_hours": filled_past_weather,
                "network": ", ".join(layers), "params": int(model.count_params()),
                "coast_stations": coast_used, "coast_values_filled_from_bradley": coast_filled}
+    summary.update(iso_info)
     if dry_run:
         summary["dry_run"] = True
         return summary
@@ -435,7 +468,8 @@ def run_once(dry_run: bool = False) -> dict:
     run_summary = {"function": "forecast-24h-dl", "keras_version": keras.__version__,
                    "issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "model_version": model_version,
                    "range_method": range_method, "layers": layers, "params": int(model.count_params()),
-                   "coast_support": True, "coast_stations": coast_used}
+                   "coast_support": True, "coast_stations": coast_used, "iso_support": True,
+                   "iso_input": bool(card.get("iso_columns")), **iso_info}
     bucket.blob(RUN_SUMMARY_KEY).upload_from_string(json.dumps(run_summary, indent=1), content_type="application/json")
     if coast_table is not None:
         try:
